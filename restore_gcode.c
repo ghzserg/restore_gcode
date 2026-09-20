@@ -168,7 +168,9 @@ int validate_json_structure(cJSON *root) {
     const char *required_fields[] = {
         "position", "absolute_coords", "e_mode", "gcode_offset",
         "pressure_advance", "retract_params", "file_params", "bed_target",
-        "extruder_target", "fan_speed", "extrude_factor", "speed_factor",
+        "extruder_target", "extruder1_target", "extruder2_target", "extruder3_target",
+        "fan_speed", "chamber_fan_speed", "chamber_cool_fan_speed",
+        "extrude_factor", "speed_factor",
         "bed_mesh_profile", "excluded_objects",  NULL
     };
 
@@ -202,23 +204,22 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
 #define SEND_CMD(cmd) do { if (send_command(sockfd, cmd) != 0) return -1; } while(0)
     char cmd[MAX_CMD_LEN];
 
-    if (en == 1)
-        SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Heating nozzle to 200 to detach part from nozzle\"");
-    else
-        SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Прогреваем сопло до 200, чтобы деталь отлипла от сопла\"");
-    SEND_CMD("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200");
-    SEND_CMD("TEMPERATURE_WAIT SENSOR=extruder MINIMUM=200 MAXIMUM=300");
-
-    if (en == 1)
-        SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Moving home\"");
-    else
-        SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Двигаемся домой\"");
-    SEND_CMD("G28");
-    SEND_CMD("_GOTO_TRASH");
-
-    SEND_CMD("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=120");
-
     cJSON *position = cJSON_GetObjectItem(root, "position");
+    cJSON *z_pos = cJSON_GetArrayItem(position, 2);
+
+    cJSON *offset = cJSON_GetObjectItem(root, "gcode_offset");
+    double z = cJSON_GetObjectItem(offset, "z_offset")->valuedouble;
+
+    // Устанавливаем расчетное место
+    double old_z = z_pos->valuedouble + z;
+    snprintf(cmd, sizeof(cmd), "SET_KINEMATIC_POSITION Z=%3.f", old_z);
+    SEND_CMD(cmd);
+    snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"SET_KINEMATIC_POSITION Z=%3.f\"", old_z);
+    SEND_CMD(cmd);
+
+    // Прогреваем сопло, поднимаемся на 5 мм, g28 X Y, возвращаем на место активный экструдер
+    SEND_CMD("_PREPARE_RESTORE_TEMP");
+
     cJSON *e = cJSON_GetArrayItem(position, 3);
     if (e && e->valuedouble != 0) {
         if (en == 1)
@@ -244,10 +245,8 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
     }
     SEND_CMD(strcmp(e_mode, "absolute") ? "M83" : "M82");
 
-    cJSON *offset = cJSON_GetObjectItem(root, "gcode_offset");
     double x = cJSON_GetObjectItem(offset, "x_offset")->valuedouble;
     double y = cJSON_GetObjectItem(offset, "y_offset")->valuedouble;
-    double z = cJSON_GetObjectItem(offset, "z_offset")->valuedouble;
     if (x != 0 || y != 0 || z != 0) {
         if (en == 1)
             snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Setting offset. X=%.3f Y=%.3f Z=%.3f\"", x, y, z);
@@ -268,7 +267,6 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         snprintf(cmd, sizeof(cmd), "_ZRESTORE_MESH_LOAD MESH=%s", mesh);
         SEND_CMD(cmd);
     }
-
 
     cJSON *pa = cJSON_GetObjectItem(root, "pressure_advance");
     double adv = cJSON_GetObjectItem(pa, "value")->valuedouble;
@@ -312,15 +310,29 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         SEND_CMD(cmd);
     }
 
-    double extruder_target = cJSON_GetObjectItem(root, "extruder_target")->valuedouble;
-    if (extruder_target > 0) {
+    double t0 = cJSON_GetObjectItem(root, "extruder_target")->valuedouble;
+    double t1 = cJSON_GetObjectItem(root, "extruder1_target")->valuedouble;
+    double t2 = cJSON_GetObjectItem(root, "extruder2_target")->valuedouble;
+    double t3 = cJSON_GetObjectItem(root, "extruder3_target")->valuedouble;
+
+    if (t0 > 0 || t1 > 0 || t2 > 0 || t3 > 0) {
         if (en == 1)
-            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Heating extruder to %.1f degrees\"", extruder_target);
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Heating active extruders -> T0: %.1f, T1: %.1f, T2: %.1f, T3: %.1f\"", t0, t1, t2, t3);
         else
-            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Грею экструдер до %.1f градусов\"", extruder_target);
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Прогрев активных экструдеров -> T0: %.1f, T1: %.1f, T2: %.1f, T3: %.1f\"", t0, t1, t2, t3);
         SEND_CMD(cmd);
-        snprintf(cmd, sizeof(cmd), "M109 S%.1f", extruder_target);
-        SEND_CMD(cmd);
+
+        // Запускаем параллельный нагрев всех ТЭН-ов одновременно через M104
+        if (t0 > 0) { snprintf(cmd, sizeof(cmd), "M104 S%.1f T0", t0); SEND_CMD(cmd); }
+        if (t1 > 0) { snprintf(cmd, sizeof(cmd), "M104 S%.1f T1", t1); SEND_CMD(cmd); }
+        if (t2 > 0) { snprintf(cmd, sizeof(cmd), "M104 S%.1f T2", t2); SEND_CMD(cmd); }
+        if (t3 > 0) { snprintf(cmd, sizeof(cmd), "M104 S%.1f T3", t3); SEND_CMD(cmd); }
+
+        // Ожидаем стабилизации температур (M109)
+        if (t0 > 0) { snprintf(cmd, sizeof(cmd), "_WAIT_TEMP T=0 EXTRUDER_TEMP=%.1f BED_TEMP=0 FROM=restore_gcode", t0); SEND_CMD(cmd); }
+        if (t1 > 0) { snprintf(cmd, sizeof(cmd), "_WAIT_TEMP T=1 EXTRUDER_TEMP=%.1f BED_TEMP=0 FROM=restore_gcode", t1); SEND_CMD(cmd); }
+        if (t2 > 0) { snprintf(cmd, sizeof(cmd), "_WAIT_TEMP T=2 EXTRUDER_TEMP=%.1f BED_TEMP=0 FROM=restore_gcode", t2); SEND_CMD(cmd); }
+        if (t3 > 0) { snprintf(cmd, sizeof(cmd), "_WAIT_TEMP T=3 EXTRUDER_TEMP=%.1f BED_TEMP=0 FROM=restore_gcode", t3); SEND_CMD(cmd); }
     }
 
     SEND_CMD("LOAD_CELL_TARE");
@@ -336,6 +348,28 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         SEND_CMD(cmd);
     }
 
+    double chamber_cool_fan_speed = cJSON_GetObjectItem(root, "chamber_cool_fan_speed")->valuedouble;
+    if (chamber_cool_fan_speed > 0) {
+        if (en == 1)
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Setting chamber_cool fan speed to %d\"", (int)(chamber_cool_fan_speed * 255));
+        else
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Включаю кулер chamber_cool до %d\"", (int)(chamber_cool_fan_speed * 255));
+        SEND_CMD(cmd);
+        snprintf(cmd, sizeof(cmd), "SET_FAN_SPEED FAN=chamber_cool_fan SPEED=%.2f", chamber_cool_fan_speed);
+        SEND_CMD(cmd);
+    }
+
+    double chamber_fan_speed = cJSON_GetObjectItem(root, "chamber_fan_speed")->valuedouble;
+    if (chamber_fan_speed > 0) {
+        if (en == 1)
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Setting chamber_cool fan speed to %d\"", (int)(chamber_fan_speed * 255));
+        else
+            snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Включаю кулер chamber до %d\"", (int)(chamber_fan_speed * 255));
+        SEND_CMD(cmd);
+        snprintf(cmd, sizeof(cmd), "SET_FAN_SPEED FAN=chamber_fan SPEED=%.2f", chamber_fan_speed);
+        SEND_CMD(cmd);
+    }
+
     double extrude_factor = cJSON_GetObjectItem(root, "extrude_factor")->valuedouble;
     if (extrude_factor > 0) {
         if (en == 1)
@@ -346,7 +380,6 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         snprintf(cmd, sizeof(cmd), "M221 S%d", (int)(extrude_factor * 100));
         SEND_CMD(cmd);
     }
-
 
     double speed_factor = cJSON_GetObjectItem(root, "speed_factor")->valuedouble;
     if (speed_factor > 0) {
@@ -450,7 +483,7 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
 
         cJSON *x_pos = cJSON_GetArrayItem(position, 0);
         cJSON *y_pos = cJSON_GetArrayItem(position, 1);
-        cJSON *z_pos = cJSON_GetArrayItem(position, 2);
+
         if (x_pos->valuedouble != 0 || y_pos->valuedouble != 0 || z_pos->valuedouble != 0) {
             if (en==1)
                 snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Returning nozzle to last position X%.3f Y%.3f Z%.3f F6000\"",
@@ -476,12 +509,6 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         else
             SEND_CMD(cJSON_GetObjectItem(root, "absolute_coords")->valueint ? "RESPOND PREFIX=\"//\" MSG=\"Устанавливаю абсолютный режим смещения\"" : "RESPOND PREFIX=\"//\" MSG=\"Устанавливаю относительный режим смещения\"");
         SEND_CMD(cJSON_GetObjectItem(root, "absolute_coords")->valueint ? "G90" : "G91");
-
-        if (en==1)
-            SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Enable IFS\"");
-        else
-            SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Включаю IFS\"");
-
 
         SEND_CMD("ZCONTROL_ABORT");
         SEND_CMD("ZCONTROL_ON");

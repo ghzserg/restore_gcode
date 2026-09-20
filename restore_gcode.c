@@ -212,9 +212,9 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
 
     // Устанавливаем расчетное место
     double old_z = z_pos->valuedouble + z;
-    snprintf(cmd, sizeof(cmd), "SET_KINEMATIC_POSITION Z=%3.f", old_z);
+    snprintf(cmd, sizeof(cmd), "SET_KINEMATIC_POSITION Z=%.3f", old_z);
     SEND_CMD(cmd);
-    snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"SET_KINEMATIC_POSITION Z=%3.f\"", old_z);
+    snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"SET_KINEMATIC_POSITION Z=%.3f\"", old_z);
     SEND_CMD(cmd);
 
     // Прогреваем сопло, поднимаемся на 5 мм, g28 X Y, возвращаем на место активный экструдер

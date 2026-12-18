@@ -202,14 +202,21 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
     double z = cJSON_GetObjectItem(offset, "z_offset")->valuedouble;
 
     // Устанавливаем расчетное место
-    double old_z = z_pos->valuedouble + z;
+    cJSON *pause_z = cJSON_GetObjectItem(root, "pause_z");
+    double old_z = cJSON_IsNumber(pause_z) ? pause_z->valuedouble : z_pos->valuedouble + z;
     snprintf(cmd, sizeof(cmd), "SET_KINEMATIC_POSITION Z=%.3f", old_z);
     SEND_CMD(cmd);
     snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"SET_KINEMATIC_POSITION Z=%.3f\"", old_z);
     SEND_CMD(cmd);
 
     // Прогреваем сопло, поднимаемся на 5 мм, g28 X Y, возвращаем на место активный экструдер
-    SEND_CMD("_PREPARE_RESTORE_TEMP");
+    cJSON *tool = cJSON_GetObjectItem(root, "print_extruder");
+    if (cJSON_IsNumber(tool) && tool->valueint >= 0 && tool->valueint < 4) {
+        snprintf(cmd, sizeof(cmd), "_PREPARE_RESTORE_TEMP T=%d", tool->valueint);
+        SEND_CMD(cmd);
+    } else {
+        SEND_CMD("_PREPARE_RESTORE_TEMP");
+    }
 
     cJSON *e = cJSON_GetArrayItem(position, 3);
     if (e && e->valuedouble != 0) {
@@ -238,7 +245,7 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
 
     double x = cJSON_GetObjectItem(offset, "x_offset")->valuedouble;
     double y = cJSON_GetObjectItem(offset, "y_offset")->valuedouble;
-    if (x != 0 || y != 0 || z != 0) {
+    {
         if (en == 1)
             snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Setting offset. X=%.3f Y=%.3f Z=%.3f\"", x, y, z);
         else

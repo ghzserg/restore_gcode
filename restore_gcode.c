@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "cJSON.h"
@@ -10,11 +11,8 @@
 #define BUFFER_SIZE 10240
 #define MAX_CMD_LEN BUFFER_SIZE+128
 
-int n=1;
 int en=1;
-char *str_request=NULL;
 
-int send_command(int sockfd, const char *command);
 
 long find_previous_newline(FILE *f, long end_pos) {
     long pos = end_pos;
@@ -33,8 +31,7 @@ long find_previous_newline(FILE *f, long end_pos) {
     return -1;
 }
 
-char *find_exclude_start(FILE *f, long end_pos, int sockfd) {
-#define SEND_CMD(cmd) do { if (send_command(sockfd, cmd) != 0) break; } while(0)
+char *find_exclude_start(FILE *f, long end_pos) {
     long start_pos = -1;
     long current_pos = 0;
     char line_buffer[BUFFER_SIZE];
@@ -83,69 +80,59 @@ char *find_exclude_start(FILE *f, long end_pos, int sockfd) {
         }
     }
 
-#undef SEND_CMD
     return result_line;
 }
 
-void create_json_request(const char *str) {
-    // Создаем JSON-запрос
-    cJSON *request = cJSON_CreateObject();
-    if (!request) {
-        return;
-    }
-
-    cJSON_AddNumberToObject(request, "id", n++);
-    cJSON_AddStringToObject(request, "method", "gcode/script");
-
-    cJSON *params = cJSON_CreateObject();
-    cJSON_AddStringToObject(params, "script", str);
-
-    // Добавление "params" в основной объект
-    cJSON_AddItemToObject(request, "params", params);
-
-    str_request = cJSON_PrintUnformatted(request);
-    //printf("%s\n", str_request);
-    cJSON_Delete(request);
-}
-
 int send_command(int sockfd, const char *command) {
-    char buffer[BUFFER_SIZE];
-    create_json_request(command);
-
-    const char terminator = '\x03';
-
-    if (str_request==NULL)
-        return -1;
-
-    if (send(sockfd, str_request, strlen(str_request), 0) == -1 || send(sockfd, &terminator, 1, 0) == -1) {
-        perror("Ошибка отправки\n");
-        close(sockfd);
+    cJSON *request = cJSON_CreateObject();
+    if (!request) return -1;
+    cJSON *params = cJSON_AddObjectToObject(request, "params");
+    if (!params || !cJSON_AddNumberToObject(request, "id", 1)
+        || !cJSON_AddStringToObject(request, "method", "gcode/script")
+        || !cJSON_AddStringToObject(params, "script", command)) {
+        cJSON_Delete(request);
         return -1;
     }
+    char *data = cJSON_PrintUnformatted(request);
+    cJSON_Delete(request);
+    if (!data) return -1;
 
-    ssize_t bytes_read = read(sockfd, buffer, sizeof(buffer) - 1);
-    if (bytes_read < 0) {
-        perror("Ошибка: Не удалось прочитать данные из сокета.");
-        return -1;
-    }
-
-    if (bytes_read == 0) {
-        perror("Соединение закрыто сервером.");
-        return -1;
-    }
-
-    // Поиск символа 0x03 (EOT) в полученном буфере
-    for (ssize_t i = 0; i < bytes_read; i++) {
-        if (buffer[i] == 0x03) {
-            buffer[i] = '\0'; // Заменяем 0x03 на нулевой байт для завершения строки
-            break;
+    // Передаём весь JSON вместе с разделителем.
+    size_t len = strlen(data);
+    data[len++] = '\x03';
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(sockfd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            free(data);
+            return -1;
         }
+        sent += n;
     }
+    free(data);
 
-    buffer[bytes_read] = '\0'; // Завершаем строку
-    //printf("%s\n",buffer);
-
-    return 0;
+    // Ответ Klipper может прийти несколькими частями.
+    char buffer[BUFFER_SIZE];
+    size_t used = 0;
+    while (used < sizeof(buffer) - 1) {
+        ssize_t n = read(sockfd, buffer + used, sizeof(buffer) - 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        char *end = memchr(buffer + used, '\x03', n);
+        used += n;
+        if (!end) continue;
+        *end = '\0';
+        cJSON *response = cJSON_Parse(buffer);
+        cJSON *id = cJSON_GetObjectItem(response, "id");
+        int ok = cJSON_IsNumber(id) && id->valueint == 1
+            && !cJSON_GetObjectItem(response, "error")
+            && cJSON_IsObject(cJSON_GetObjectItem(response, "result"));
+        if (!ok) fprintf(stderr, "%s\n", buffer);
+        cJSON_Delete(response);
+        return ok ? 0 : -1;
+    }
+    return -1;
 }
 
 char* read_file(const char *filename) {
@@ -201,7 +188,11 @@ int validate_json_structure(cJSON *root) {
 }
 
 int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
-#define SEND_CMD(cmd) do { if (send_command(sockfd, cmd) != 0) return -1; } while(0)
+    char *script = NULL;
+    size_t script_len = 0;
+    FILE *stream = open_memstream(&script, &script_len);
+    if (!stream) return -1;
+#define SEND_CMD(cmd) do { if (fprintf(stream, "%s\n", cmd) < 0) goto fail; } while(0)
     char cmd[MAX_CMD_LEN];
 
     cJSON *position = cJSON_GetObjectItem(root, "position");
@@ -429,23 +420,24 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
                     snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Cannot open file\"");
                 else
                     snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Не могу открыть файл\"");
-                SEND_CMD(cmd);
-                return 1;
+                fprintf(stderr, "%s\n", cmd);
+                goto fail;
             }
 
             if (en == 1)
                 SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Loading object list\"");
             else
                 SEND_CMD("RESPOND PREFIX=\"//\" MSG=\"Загружаю список объектов\"");
-            char *exclude_line = find_exclude_start(f, fpos, sockfd);
+            char *exclude_line = find_exclude_start(f, fpos);
             if (exclude_line != NULL) {
                 if (en == 1)
                     snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Marking object start\"");
                 else
                     snprintf(cmd, sizeof(cmd), "RESPOND PREFIX=\"//\" MSG=\"Помечаю старт объекта\"");
                 SEND_CMD(cmd);
-                SEND_CMD(exclude_line);
+                int written = fprintf(stream, "%s\n", exclude_line);
                 free(exclude_line);
+                if (written < 0) goto fail;
             }
 
             // Получаем массив excluded_objects
@@ -558,7 +550,18 @@ int generate_gcode(cJSON *root, int sockfd, const char *prefix) {
         SEND_CMD("_AFTER_RESTORE");
     }
 #undef SEND_CMD
-    return 0;
+    if (fclose(stream) != 0) {
+        free(script);
+        return -1;
+    }
+    int result = send_command(sockfd, script);
+    free(script);
+    return result;
+
+fail:
+    fclose(stream);
+    free(script);
+    return -1;
 }
 
 int main(int argc, char *argv[]) {
